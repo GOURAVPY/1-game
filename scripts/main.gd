@@ -1,695 +1,690 @@
 extends Node2D
-## Canyon Hold: the whole game loop, drawing and input.
-## Content (units, monsters, waves) lives in content.gd.
+## Canyon Hold: drawing and input. The game rules live in sim.gd, the numbers in content.gd.
 ##
 ## Test modes (pass after "--" on the Godot command line):
-##   --autotest           play 20 waves with a simple bot, print results, quit
-##   --shot=<file.png>    set up a sample battle, save a screenshot, quit
+##   --autotest                 run the rule checks without a window, print results, quit
+##   --shot=<file.png>          let a bot play for a while, save a screenshot, quit
+##   --shot-time=<seconds>      how long the bot plays before the screenshot (default 150)
 
 const Content = preload("res://scripts/content.gd")
+const Sim = preload("res://scripts/sim.gd")
 
 const W := 720.0
 const H := 1280.0
-const LANE_LEFT := 150.0
-const LANE_RIGHT := 570.0
-const SPAWN_Y := 110.0
-const GATE_Y := 800.0
-const GRID_COLS := 5
-const GRID_ROWS := 3
-const SLOT := 100.0
-const GRID_X := 110.0
-const GRID_TOP := 860.0
-const BAR_Y := 1172.0
-const STEP := 1.0 / 60.0
+const MAP_H := 768.0
+const PANEL_Y := 768.0
+const CARD_H := 82.0
+const CARD_GAP := 8.0
 
-enum Phase { BUILD, WAVE, WON, LOST }
+const C_PLATEAU := Color("131824")
+const C_SHADOW := Color("0a0d15")
+const C_RIM := Color("55607c")
+const C_WALL := Color("2a3144")
+const C_FLOOR := Color("3a4052")
+const C_PANEL := Color("171b26")
+const C_CARD := Color("222838")
+const C_TEXT := Color("eef2fa")
+const C_DIM := Color("9aa4b8")
+const C_CASH := Color("ffd76a")
+const C_ACCENT := Color("4fc3ff")
+const C_BTN := Color("1f8fd6")
+const C_BTN_OFF := Color("343c50")
+const C_DANGER := Color("ff5a4a")
+const UNIT_COLORS: Array[Color] = [Color("e6f6ff"), Color("9fe0ff"), Color("b9c7e6"), Color("ffe2a8")]
 
-var phase := Phase.BUILD
-var gold := 0
-var wave := 0
-var gate_hp := 0.0
-var enemies: Array = []
-var projectiles: Array = []
-var effects: Array = []
-var slots: Array = []
-var spawn_queue: Array = []
-var spawn_timer := 0.0
-var game_speed := 1.0
-var drag_from := -1
-var drag_pos := Vector2.ZERO
-var message := ""
-var message_time := 0.0
-var time := 0.0
-var end_time := 0.0
-var rng := RandomNumberGenerator.new()
+const HORDE_SHADER := """
+shader_type canvas_item;
+varying float shade;
+void vertex() {
+	shade = fract(sin(float(INSTANCE_ID) * 12.9898) * 43758.5453);
+}
+void fragment() {
+	float a = texture(TEXTURE, UV).a;
+	COLOR = vec4(mix(vec3(1.0, 0.66, 0.20), vec3(0.93, 0.26, 0.12), shade), a);
+}
+"""
+
+var sim: Sim
 var font: Font
-var left_wall := PackedVector2Array()
-var right_wall := PackedVector2Array()
-var pebbles: Array = []
+var world: Node2D
+var bg: Node2D
+var top: Node2D
+var hud: Node2D
+var mm: MultiMesh
+var buf := PackedFloat32Array()
+var glow_tex: Texture2D
+var brutes := PackedVector2Array()
+var fx: Array = []
+var decals: Array = []
+var buttons: Array = []
+var speed := 1.0
+var acc := 0.0
+var aiming := false
+var banner := ""
+var banner_t := 0.0
+var plane := {}
+var shake := 0.0
+var drawn_map := -1
+var clock := 0.0
 
 
 func _ready() -> void:
 	font = ThemeDB.fallback_font
-	_build_canyon()
-	reset()
 	var args := OS.get_cmdline_user_args()
 	if "--autotest" in args:
-		_run_autotest()
-		get_tree().quit()
+		get_tree().quit(_run_autotest())
 		return
+	sim = Sim.new()
+	sim.rng.randomize()
+	_build_nodes()
+	var shot := ""
+	var shot_time := 150.0
 	for a in args:
 		if a.begins_with("--shot="):
-			_take_screenshot(a.substr(7))
-			return
+			shot = a.substr(7)
+		elif a.begins_with("--shot-time="):
+			shot_time = float(a.substr(12))
+	if shot != "":
+		_take_screenshot(shot, shot_time)
 
 
-func reset() -> void:
-	phase = Phase.BUILD
-	gold = Content.START_GOLD
-	wave = 0
-	gate_hp = Content.GATE_HP
-	enemies.clear()
-	projectiles.clear()
-	effects.clear()
-	spawn_queue.clear()
-	slots.clear()
-	slots.resize(GRID_COLS * GRID_ROWS)
-	drag_from = -1
-	game_speed = 1.0
-	_say("Buy soldiers, then start the wave!")
+func _build_nodes() -> void:
+	glow_tex = _radial_texture(128, 0.0)
+	world = Node2D.new()
+	add_child(world)
+	bg = Node2D.new()
+	bg.draw.connect(_draw_bg)
+	world.add_child(bg)
+	# The horde is one batch of tiny quads, so thousands of creatures stay cheap to draw.
+	var quad := QuadMesh.new()
+	quad.size = Vector2(9, 9)
+	mm = MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_2D
+	mm.mesh = quad
+	mm.instance_count = Content.MAX_ALIVE
+	mm.visible_instance_count = 0
+	buf.resize(Content.MAX_ALIVE * 8)
+	for i in Content.MAX_ALIVE:
+		buf[i * 8] = 1.0
+		buf[i * 8 + 5] = 1.0
+	var horde := MultiMeshInstance2D.new()
+	horde.multimesh = mm
+	horde.texture = _radial_texture(32, 0.6)
+	var mat := ShaderMaterial.new()
+	var sh := Shader.new()
+	sh.code = HORDE_SHADER
+	mat.shader = sh
+	horde.material = mat
+	world.add_child(horde)
+	top = Node2D.new()
+	top.draw.connect(_draw_top)
+	world.add_child(top)
+	hud = Node2D.new()
+	hud.draw.connect(_draw_hud)
+	add_child(hud)
 
 
-# ---------------------------------------------------------------- game rules
+## A white disc that fades to clear at the edge. `solid` is how much of the middle is fully white.
+func _radial_texture(size: int, solid: float) -> Texture2D:
+	var g := Gradient.new()
+	g.offsets = PackedFloat32Array([0.0, maxf(solid, 0.01), 1.0])
+	g.colors = PackedColorArray([Color.WHITE, Color(1, 1, 1, 1.0 if solid > 0.0 else 0.55), Color(1, 1, 1, 0)])
+	var t := GradientTexture2D.new()
+	t.gradient = g
+	t.fill = GradientTexture2D.FILL_RADIAL
+	t.fill_from = Vector2(0.5, 0.5)
+	t.fill_to = Vector2(1.0, 0.5)
+	t.width = size
+	t.height = size
+	return t
 
-func start_wave() -> void:
-	if phase != Phase.BUILD:
+
+# ---------------------------------------------------------------- frame
+
+func _process(delta: float) -> void:
+	if sim == null:
 		return
-	wave += 1
-	spawn_queue = Content.build_wave(wave, rng)
-	spawn_timer = 0.6
-	phase = Phase.WAVE
-	if Content.BOSSES.has(wave):
-		_say("Wave %d - a boss is coming!" % wave)
-	else:
-		_say("Wave %d" % wave)
+	var dt := minf(delta, 0.1) * speed
+	# The game waits while you choose a new soldier.
+	if sim.offer.is_empty():
+		acc += dt
+		while acc >= Sim.TICK:
+			acc -= Sim.TICK
+			_advance()
+	_refresh()
 
 
-func buy(type: String) -> bool:
-	var cost: int = Content.UNITS[type]["cost"]
-	if gold < cost:
-		_say("Not enough gold")
-		return false
-	var slot := slots.find(null)
-	if slot == -1:
-		_say("Grid full - merge soldiers!")
-		return false
-	gold -= cost
-	slots[slot] = {"type": type, "level": 1, "cd": 0.0}
-	_ring(slot_center(slot), Content.UNITS[type]["color"], 50.0)
-	return true
+func _advance() -> void:
+	sim.tick()
+	_consume(sim.events)
+	_age(Sim.TICK)
 
 
-## Drop the unit from slot a onto slot b: merge, move or swap.
-## Returns "merge", "move", "swap" or "" if nothing happened.
-func drop_unit(a: int, b: int) -> String:
-	if a == b or a < 0 or b < 0 or slots[a] == null:
-		return ""
-	var ua: Dictionary = slots[a]
-	if slots[b] == null:
-		slots[b] = ua
-		slots[a] = null
-		return "move"
-	var ub: Dictionary = slots[b]
-	if can_merge(ua, ub):
-		ub["level"] += 1
-		slots[a] = null
-		_ring(slot_center(b), Color(1, 0.9, 0.3), 70.0)
-		_pop(slot_center(b), "LEVEL %d!" % ub["level"], Color(1, 0.9, 0.3))
-		return "merge"
-	slots[b] = ua
-	slots[a] = ub
-	return "swap"
+func _refresh() -> void:
+	_sync_horde()
+	if sim.map_id != drawn_map:
+		drawn_map = sim.map_id
+		decals.clear()
+		bg.queue_redraw()
+	world.position = Vector2(randf_range(-1, 1), randf_range(-1, 1)) * shake
+	top.queue_redraw()
+	hud.queue_redraw()
 
 
-func can_merge(ua, ub) -> bool:
-	return ua != null and ub != null and ua["type"] == ub["type"] \
-		and ua["level"] == ub["level"] and ua["level"] < Content.MAX_LEVEL
+func _sync_horde() -> void:
+	var xs := sim.px
+	var ys := sim.py
+	var kinds := sim.kind
+	brutes.clear()
+	for i in sim.count:
+		var x := xs[i]
+		var y := ys[i]
+		buf[i * 8 + 3] = x
+		buf[i * 8 + 7] = y
+		if kinds[i] == 1:
+			brutes.append(Vector2(x, y))
+	mm.buffer = buf
+	mm.visible_instance_count = sim.count
 
 
-func step(dt: float) -> void:
-	time += dt
-	message_time -= dt
-	if phase == Phase.WAVE:
-		_spawn_step(dt)
-	if phase == Phase.WAVE or phase == Phase.BUILD:
-		_enemy_step(dt)
-		_unit_step(dt)
-		_projectile_step(dt)
-		_cleanup_dead()
-		if phase == Phase.WAVE and spawn_queue.is_empty() and enemies.is_empty():
-			_wave_cleared()
-	for fx in effects:
-		fx["t"] += dt
-	effects = effects.filter(func(fx): return fx["t"] < fx["life"])
+func _consume(events: Array) -> void:
+	for e in events:
+		match e["k"]:
+			"hit":
+				if fx.size() < 400:
+					var melee: bool = Content.UNITS[Content.UNIT_ORDER[e["type"]]]["reach"] <= 1
+					fx.append({"k": "slash" if melee else "shot", "a": e["from"], "b": e["to"], "t": 0.0, "life": 0.12})
+			"lob":
+				fx.append({"k": "lob", "a": e["from"], "b": e["to"], "t": 0.0, "life": 0.3})
+			"boom":
+				fx.append({"k": "boom", "a": e["pos"], "r": e["r"], "t": 0.0, "life": 0.4})
+				_decal(e["pos"], e["r"] * 0.7, Color(0.03, 0.03, 0.05, 0.5), 9.0)
+				if e["r"] >= Content.STRIKE_RADIUS:
+					shake = maxf(shake, 5.0)
+			"die":
+				var big: bool = e["kind"] == 1
+				_decal(e["pos"], 9.0 if big else 4.5, Color(0.55, 0.16, 0.06, 0.5), 7.0)
+			"fall":
+				fx.append({"k": "fall", "a": e["pos"], "t": 0.0, "life": 0.35})
+			"leak":
+				shake = maxf(shake, 3.0)
+				fx.append({"k": "leak", "a": sim.goal, "t": 0.0, "life": 0.3})
+			"cleared":
+				_say("LEVEL %d CLEARED   +$%d" % [e["level"], e["bonus"]])
+			"overrun":
+				_say("OVERRUN - HOLD THE LINE AGAIN")
+				shake = 8.0
+			"level":
+				aiming = false
+				_say("LEVEL %d - %s" % [e["level"], Content.MAPS[sim.map_id]["name"]])
 
 
-func _spawn_step(dt: float) -> void:
-	if spawn_queue.is_empty():
-		return
-	spawn_timer -= dt
-	if spawn_timer <= 0.0:
-		_spawn_enemy(spawn_queue.pop_front())
-		spawn_timer = Content.spawn_interval(wave)
+func _decal(pos: Vector2, r: float, col: Color, life: float) -> void:
+	if decals.size() >= 260:
+		decals.pop_front()
+	decals.append({"a": pos, "r": r, "c": col, "t": 0.0, "life": life})
 
 
-func _spawn_enemy(type: String) -> void:
-	var d: Dictionary = Content.ENEMIES[type]
-	var hp: float = d["hp"] * Content.hp_mult(wave)
-	var r: float = d["radius"]
-	enemies.append({
-		"type": type,
-		"pos": Vector2(rng.randf_range(LANE_LEFT + r + 20, LANE_RIGHT - r - 20), SPAWN_Y),
-		"hp": hp, "max_hp": hp,
-		"speed": d["speed"] * rng.randf_range(0.9, 1.1),
-		"gate_dps": d["gate_dps"],
-		"gold": d["gold"],
-		"radius": r,
-		"color": d["color"],
-		"boss": d["boss"],
-		"flash": 0.0,
-		"phase": rng.randf() * TAU,
-	})
-	if d["boss"]:
-		_say("%s has arrived!" % d["name"])
-
-
-func _enemy_step(dt: float) -> void:
-	for e in enemies:
-		e["flash"] = maxf(0.0, e["flash"] - dt)
-		var stop_y: float = GATE_Y - 24.0 - e["radius"]
-		var pos: Vector2 = e["pos"]
-		if pos.y < stop_y:
-			pos.y = minf(stop_y, pos.y + e["speed"] * dt)
-			e["pos"] = pos
-		else:
-			gate_hp -= e["gate_dps"] * dt
-	if gate_hp <= 0.0 and phase != Phase.LOST:
-		gate_hp = 0.0
-		phase = Phase.LOST
-		end_time = time
-		drag_from = -1
-
-
-func _unit_step(dt: float) -> void:
-	for i in slots.size():
-		var u = slots[i]
-		if u == null:
-			continue
-		u["cd"] -= dt
-		if u["cd"] > 0.0:
-			continue
-		var info: Dictionary = Content.UNITS[u["type"]]
-		var from := slot_center(i)
-		var target = _pick_target(from, info["range"])
-		if target == null:
-			u["cd"] = 0.0
-			continue
-		projectiles.append({
-			"type": u["type"],
-			"pos": from + Vector2(0, -30),
-			"target": target,
-			"aim": target["pos"],
-			"speed": info["proj_speed"],
-			"damage": Content.unit_damage(u["type"], u["level"]),
-			"splash": info["splash"],
-			"color": info["color"],
-		})
-		u["cd"] = 1.0 / Content.unit_rate(u["type"], u["level"])
-
-
-## The monster closest to the gate that is in range.
-func _pick_target(from: Vector2, reach: float):
-	var best = null
-	for e in enemies:
-		if e["hp"] <= 0.0:
-			continue
-		if from.distance_to(e["pos"]) > reach + e["radius"]:
-			continue
-		if best == null or e["pos"].y > best["pos"].y:
-			best = e
-	return best
-
-
-func _projectile_step(dt: float) -> void:
-	var keep: Array = []
-	for p in projectiles:
-		var t: Dictionary = p["target"]
-		if t["hp"] > 0.0:
-			p["aim"] = t["pos"]
-		var to: Vector2 = p["aim"] - p["pos"]
-		var move: float = p["speed"] * dt
-		if to.length() <= move:
-			_hit(p)
-		else:
-			p["pos"] += to.normalized() * move
-			keep.append(p)
-	projectiles = keep
-
-
-func _hit(p: Dictionary) -> void:
-	if p["splash"] > 0.0:
-		for e in enemies:
-			if e["hp"] > 0.0 and e["pos"].distance_to(p["aim"]) <= p["splash"] + e["radius"]:
-				_damage(e, p["damage"])
-		_ring(p["aim"], Color(1.0, 0.55, 0.2), p["splash"])
-	elif p["target"]["hp"] > 0.0:
-		_damage(p["target"], p["damage"])
-
-
-func _damage(e: Dictionary, amount: float) -> void:
-	e["hp"] -= amount
-	e["flash"] = 0.08
-
-
-func _cleanup_dead() -> void:
-	var alive: Array = []
-	for e in enemies:
-		if e["hp"] > 0.0:
-			alive.append(e)
-		else:
-			gold += e["gold"]
-			_pop(e["pos"], "+%d" % e["gold"], Color(1, 0.85, 0.2))
-			_ring(e["pos"], e["color"], e["radius"] * 1.6)
-	enemies = alive
-
-
-func _wave_cleared() -> void:
-	var bonus: int = Content.wave_bonus(wave)
-	gold += bonus
-	if wave >= Content.FINAL_WAVE:
-		phase = Phase.WON
-		end_time = time
-		drag_from = -1
-		_say("The canyon is safe!")
-	else:
-		phase = Phase.BUILD
-		_say("Wave %d cleared! +%d gold" % [wave, bonus])
-
-
-# ---------------------------------------------------------------- helpers
-
-func slot_rect(i: int) -> Rect2:
-	var col := i % GRID_COLS
-	var row := i / GRID_COLS
-	return Rect2(GRID_X + col * SLOT, GRID_TOP + row * SLOT, SLOT, SLOT)
-
-
-func slot_center(i: int) -> Vector2:
-	return slot_rect(i).get_center()
-
-
-func slot_at(p: Vector2) -> int:
-	for i in slots.size():
-		if slot_rect(i).has_point(p):
-			return i
-	return -1
-
-
-func shop_rect(i: int) -> Rect2:
-	return Rect2(16 + i * 156, BAR_Y, 148, 96)
-
-
-func start_rect() -> Rect2:
-	return Rect2(488, BAR_Y, 216, 96)
-
-
-func speed_rect() -> Rect2:
-	return Rect2(604, 18, 100, 52)
+func _age(dt: float) -> void:
+	clock += dt
+	banner_t = maxf(0.0, banner_t - dt)
+	shake = maxf(0.0, shake - dt * 18.0)
+	for f in fx:
+		f["t"] += dt
+	fx = fx.filter(func(f): return f["t"] < f["life"])
+	for d in decals:
+		d["t"] += dt
+	decals = decals.filter(func(d): return d["t"] < d["life"])
+	if not plane.is_empty():
+		plane["t"] += dt
+		if plane["t"] > 1.6:
+			plane = {}
 
 
 func _say(text: String) -> void:
-	message = text
-	message_time = 2.5
+	banner = text
+	banner_t = 2.2
 
 
-func _pop(pos: Vector2, text: String, col: Color) -> void:
-	effects.append({"kind": "text", "pos": pos, "text": text, "color": col, "t": 0.0, "life": 0.9})
-
-
-func _ring(pos: Vector2, col: Color, radius: float) -> void:
-	effects.append({"kind": "ring", "pos": pos, "color": col, "radius": radius, "t": 0.0, "life": 0.35})
-
-
-# ---------------------------------------------------------------- frame + input
-
-func _process(delta: float) -> void:
-	# Fixed steps keep the game the same at any frame rate.
-	var total := minf(delta, 0.1) * game_speed
-	while total > 0.0:
-		var dt := minf(STEP, total)
-		step(dt)
-		total -= dt
-	queue_redraw()
-
-
-func _notification(what: int) -> void:
-	# If the window loses focus mid-drag the release never arrives; drop the drag.
-	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
-		drag_from = -1
-
+# ---------------------------------------------------------------- input
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventMouseMotion:
-		drag_pos = get_global_mouse_position()
-		return
 	var mb := event as InputEventMouseButton
-	if mb == null or mb.button_index != MOUSE_BUTTON_LEFT:
+	if mb == null or mb.button_index != MOUSE_BUTTON_LEFT or not mb.pressed or sim == null:
 		return
 	var p := get_global_mouse_position()
-	drag_pos = p
-	if mb.pressed:
-		_on_press(p)
-	elif drag_from >= 0:
-		var target := slot_at(p)
-		if target >= 0:
-			drop_unit(drag_from, target)
-		drag_from = -1
-
-
-func _on_press(p: Vector2) -> void:
-	if phase == Phase.WON or phase == Phase.LOST:
-		# Short pause so a stray tap doesn't skip the end screen.
-		if time - end_time >= 1.0:
-			reset()
-		return
-	if speed_rect().has_point(p):
-		game_speed = 2.0 if game_speed == 1.0 else 1.0
-		return
-	for i in Content.SHOP.size():
-		if shop_rect(i).has_point(p):
-			buy(Content.SHOP[i])
+	for b in buttons:
+		var rc: Rect2 = b["rect"]
+		if rc.has_point(p):
+			_press(b["action"], b["arg"])
 			return
-	if start_rect().has_point(p):
-		start_wave()
-		return
-	var s := slot_at(p)
-	if s >= 0 and slots[s] != null:
-		drag_from = s
+	if aiming and sim.offer.is_empty() and p.y < MAP_H:
+		var dir := sim.call_strike(p)
+		if dir != Vector2.ZERO:
+			plane = {"pos": p, "dir": dir, "t": 0.0}
+			aiming = false
 
 
-# ---------------------------------------------------------------- drawing
+func _press(action: String, arg: String) -> void:
+	match action:
+		"upgrade":
+			sim.upgrade(arg)
+		"unlock":
+			sim.buy_unlock()
+		"choose":
+			sim.choose(arg)
+		"buy_strike":
+			sim.buy_strike()
+		"aim":
+			aiming = not aiming
+		"speed":
+			speed = 2.0 if speed == 1.0 else 1.0
 
-func _build_canyon() -> void:
+
+# ---------------------------------------------------------------- drawing: canyon
+
+func _draw_bg() -> void:
 	var r := RandomNumberGenerator.new()
-	r.seed = 7
-	left_wall = PackedVector2Array([Vector2(0, 0)])
-	right_wall = PackedVector2Array([Vector2(W, 0)])
-	var y := 0.0
-	while y <= GATE_Y + 40:
-		left_wall.append(Vector2(LANE_LEFT - r.randf_range(0, 40), y))
-		right_wall.append(Vector2(LANE_RIGHT + r.randf_range(0, 40), y))
-		y += 48.0
-	left_wall.append(Vector2(0, GATE_Y + 40))
-	right_wall.append(Vector2(W, GATE_Y + 40))
-	for i in 60:
-		pebbles.append([Vector2(r.randf_range(LANE_LEFT, LANE_RIGHT), r.randf_range(0, GATE_Y)), r.randf_range(2, 6)])
+	r.seed = 100 + sim.map_id
+	bg.draw_rect(Rect2(-20, -20, W + 40, MAP_H + 40), C_PLATEAU)
+	for i in 260:
+		var p := Vector2(r.randf_range(0, W), r.randf_range(0, MAP_H))
+		var light := r.randf() < 0.5
+		bg.draw_circle(p, r.randf_range(2, 9), Color("1a2131") if light else Color("0f131d"))
+	var hw: float = sim.half_width + 10.0
+	for layer in [[34.0, C_SHADOW], [20.0, C_RIM], [12.0, C_WALL], [0.0, C_FLOOR]]:
+		for path in sim.paths:
+			var width: float = (hw + layer[0]) * 2.0
+			bg.draw_polyline(path, layer[1], width, true)
+			var last: Vector2 = path[path.size() - 1]
+			bg.draw_circle(last, width * 0.5, layer[1])
+	# Worn track down the middle, and loose stones.
+	for path in sim.paths:
+		bg.draw_polyline(path, Color(1, 1, 1, 0.035), hw * 1.1, true)
+	for c in sim.floor_cells:
+		if r.randf() < 0.16:
+			var p: Vector2 = sim._cell_center(c) + Vector2(r.randf_range(-7, 7), r.randf_range(-7, 7))
+			bg.draw_circle(p, r.randf_range(1.0, 2.6), Color(0, 0, 0, 0.22))
+	# Firelight where the horde pours in, cold light around your base.
+	for path in sim.paths:
+		var start: Vector2 = path[0]
+		if start.y < 0.0:
+			_glow(bg, Vector2(start.x, 10), 240.0, Color(1.0, 0.42, 0.12, 0.42))
+	_glow(bg, sim.goal, 210.0, Color(0.30, 0.75, 1.0, 0.30))
 
 
-func _draw() -> void:
-	# Canyon floor and walls
-	draw_rect(Rect2(0, 0, W, H), Color(0.12, 0.09, 0.07))
-	draw_rect(Rect2(LANE_LEFT - 40, 0, LANE_RIGHT - LANE_LEFT + 80, GATE_Y + 40), Color(0.62, 0.46, 0.30))
-	for pb in pebbles:
-		draw_circle(pb[0], pb[1], Color(0.52, 0.38, 0.25))
-	draw_colored_polygon(left_wall, Color(0.40, 0.25, 0.16))
-	draw_colored_polygon(right_wall, Color(0.40, 0.25, 0.16))
-	draw_polyline(left_wall, Color(0.28, 0.17, 0.11), 4.0)
-	draw_polyline(right_wall, Color(0.28, 0.17, 0.11), 4.0)
-	# Cave the horde comes out of
-	draw_circle(Vector2(W / 2, 40), 110, Color(0.10, 0.06, 0.05))
-	draw_circle(Vector2(W / 2, 40), 80, Color(0.03, 0.02, 0.02))
-
-	for e in enemies:
-		_draw_enemy(e)
-	_draw_gate()
-
-	# Army platform and grid
-	draw_rect(Rect2(0, GATE_Y + 40, W, BAR_Y - GATE_Y - 48), Color(0.30, 0.30, 0.33))
-	for i in slots.size():
-		var rc := slot_rect(i).grow(-5)
-		var col := Color(0.22, 0.22, 0.25)
-		if drag_from >= 0 and i != drag_from and can_merge(slots[drag_from], slots[i]):
-			col = Color(0.55, 0.48, 0.15)
-		draw_rect(rc, col)
-		draw_rect(rc, Color(0.40, 0.40, 0.45), false, 2.0)
-		if slots[i] != null and i != drag_from:
-			_draw_unit(slots[i], slot_center(i), 1.0)
-	if drag_from >= 0 and slots[drag_from] != null:
-		_draw_unit(slots[drag_from], drag_pos, 0.8)
-
-	for p in projectiles:
-		_draw_projectile(p)
-	for fx in effects:
-		var k: float = fx["t"] / fx["life"]
-		var c: Color = fx["color"]
-		if fx["kind"] == "ring":
-			draw_arc(fx["pos"], fx["radius"] * (0.4 + 0.6 * k), 0, TAU, 32, Color(c, 1.0 - k), 4.0)
-		else:
-			_text(fx["pos"] + Vector2(-60, -20 - 40 * k), fx["text"], 26, Color(c, 1.0 - k), 120)
-
-	_draw_hud()
-	_draw_bar()
-	if phase == Phase.WON or phase == Phase.LOST:
-		_draw_end_screen()
+func _glow(cv: Node2D, pos: Vector2, radius: float, col: Color) -> void:
+	cv.draw_texture_rect(glow_tex, Rect2(pos - Vector2(radius, radius), Vector2(radius, radius) * 2.0), false, col)
 
 
-func _draw_enemy(e: Dictionary) -> void:
-	var p: Vector2 = e["pos"]
-	var r: float = e["radius"]
-	var bob := sin(time * 8.0 + e["phase"]) * 2.0
-	p.y += bob
-	var body: Color = e["color"]
-	if e["flash"] > 0.0:
-		body = Color.WHITE
-	draw_circle(p + Vector2(0, r * 0.8), r * 0.9, Color(0, 0, 0, 0.25))
-	match e["type"]:
-		"brute":
-			draw_rect(Rect2(p.x - r, p.y - r * 0.8, r * 2, r * 1.8), body)
-			draw_line(p + Vector2(r * 0.8, -r * 0.2), p + Vector2(r * 1.6, r * 0.8), Color(0.35, 0.25, 0.15), 6.0)
-		"runner":
-			draw_colored_polygon(PackedVector2Array([p + Vector2(0, r * 1.3), p + Vector2(-r, -r * 0.7), p + Vector2(r, -r * 0.7)]), body)
-		_:
-			draw_circle(p, r, body)
-	# Horns for big ones, crown for bosses
-	if e["boss"]:
-		for k in 5:
-			var x := -r * 0.8 + k * r * 0.4
-			draw_colored_polygon(PackedVector2Array([p + Vector2(x - 6, -r * 0.8), p + Vector2(x + 6, -r * 0.8), p + Vector2(x, -r * 1.4)]), Color(1.0, 0.8, 0.2))
-	elif e["type"] == "brute" or e["type"] == "grunt":
-		draw_line(p + Vector2(-r * 0.6, -r * 0.7), p + Vector2(-r * 0.9, -r * 1.2), Color(0.9, 0.9, 0.8), 3.0)
-		draw_line(p + Vector2(r * 0.6, -r * 0.7), p + Vector2(r * 0.9, -r * 1.2), Color(0.9, 0.9, 0.8), 3.0)
-	# Angry eyes
-	draw_circle(p + Vector2(-r * 0.35, -r * 0.1), r * 0.18, Color(1, 0.9, 0.2))
-	draw_circle(p + Vector2(r * 0.35, -r * 0.1), r * 0.18, Color(1, 0.9, 0.2))
-	# Health bar
-	var w := r * 2.2
-	var top := p.y - r - (22.0 if e["boss"] else 12.0)
-	draw_rect(Rect2(p.x - w / 2, top, w, 6), Color(0.15, 0, 0))
-	draw_rect(Rect2(p.x - w / 2, top, w * clampf(e["hp"] / e["max_hp"], 0, 1), 6), Color(0.9, 0.2, 0.2))
+# ---------------------------------------------------------------- drawing: battle
+
+func _draw_top() -> void:
+	for d in decals:
+		var c: Color = d["c"]
+		var fade: float = 1.0 - d["t"] / d["life"]
+		top.draw_circle(d["a"], d["r"], Color(c, c.a * fade))
+	_draw_base()
+	for p in brutes:
+		top.draw_circle(p, 10.0, Color("3a0f08"))
+		top.draw_circle(p, 7.5, Color("d8431c"))
+		top.draw_circle(p + Vector2(-2.5, -1), 1.6, Color("ffe08a"))
+		top.draw_circle(p + Vector2(2.5, -1), 1.6, Color("ffe08a"))
+	var xs := sim.ux
+	var ys := sim.uy
+	var types := sim.utype
+	for i in sim.ucount:
+		_draw_unit(top, Vector2(xs[i], ys[i]), types[i], 1.0)
+	for f in fx:
+		_draw_fx(f)
+	if not plane.is_empty():
+		_draw_plane()
+	if aiming:
+		var m := top.get_local_mouse_position()
+		if m.y < MAP_H:
+			top.draw_arc(m, Content.STRIKE_RADIUS, 0, TAU, 40, Color(C_DANGER, 0.9), 2.0)
+			top.draw_line(m + Vector2(-12, 0), m + Vector2(12, 0), C_DANGER, 2.0)
+			top.draw_line(m + Vector2(0, -12), m + Vector2(0, 12), C_DANGER, 2.0)
 
 
-func _draw_gate() -> void:
-	var wood := Color(0.45, 0.30, 0.16)
-	draw_rect(Rect2(LANE_LEFT - 40, GATE_Y - 24, LANE_RIGHT - LANE_LEFT + 80, 48), wood)
-	var x := LANE_LEFT - 40
-	while x < LANE_RIGHT + 40:
-		draw_line(Vector2(x, GATE_Y - 24), Vector2(x, GATE_Y + 24), Color(0.30, 0.19, 0.10), 3.0)
-		draw_colored_polygon(PackedVector2Array([Vector2(x, GATE_Y - 24), Vector2(x + 24, GATE_Y - 24), Vector2(x + 12, GATE_Y - 40)]), wood)
-		x += 24.0
-	for tx in [LANE_LEFT - 60, LANE_RIGHT + 20]:
-		draw_rect(Rect2(tx, GATE_Y - 60, 40, 100), Color(0.50, 0.50, 0.55))
-		draw_rect(Rect2(tx, GATE_Y - 60, 40, 100), Color(0.30, 0.30, 0.35), false, 3.0)
+func _draw_base() -> void:
+	var g := sim.goal
+	var frac: float = clampf(sim.base_hp / Content.BASE_HP, 0.0, 1.0)
+	top.draw_circle(g, 30.0, Color("0e1420"))
+	top.draw_arc(g, 30.0, 0, TAU, 48, Color("2c3a52"), 5.0)
+	var col := C_ACCENT.lerp(C_DANGER, 1.0 - frac)
+	if frac > 0.0:
+		top.draw_arc(g, 30.0, -PI / 2, -PI / 2 + TAU * frac, 48, col, 5.0)
+	top.draw_circle(g, 12.0 + sin(clock * 3.0) * 1.2, Color(col, 0.85))
 
 
-func _draw_unit(u: Dictionary, c: Vector2, alpha: float, show_level := true) -> void:
-	var info: Dictionary = Content.UNITS[u["type"]]
-	var col: Color = Color(info["color"], alpha)
-	var skin := Color(0.95, 0.80, 0.65, alpha)
-	var lv: int = u["level"]
-	var s: float = 1.0 + 0.08 * (lv - 1)
-	draw_circle(c + Vector2(0, 30), 26 * s, Color(0, 0, 0, 0.25 * alpha))
-	draw_rect(Rect2(c.x - 16 * s, c.y - 6 * s, 32 * s, 34 * s), col)
-	draw_circle(c + Vector2(0, -16 * s), 13 * s, skin)
-	match u["type"]:
-		"spear":
-			draw_line(c + Vector2(24, 30), c + Vector2(24, -40), Color(0.6, 0.45, 0.25, alpha), 4.0)
-			draw_colored_polygon(PackedVector2Array([c + Vector2(18, -40), c + Vector2(30, -40), c + Vector2(24, -56)]), Color(0.85, 0.85, 0.9, alpha))
-			draw_arc(c + Vector2(0, -18 * s), 14 * s, PI, TAU, 12, Color(0.6, 0.6, 0.7, alpha), 6.0)
-		"archer":
-			draw_arc(c + Vector2(22, 0), 26, -PI / 2.5, PI / 2.5, 12, Color(0.5, 0.32, 0.15, alpha), 4.0)
-			draw_line(c + Vector2(30, -22), c + Vector2(30, 22), Color(0.9, 0.9, 0.9, alpha), 1.5)
-			draw_colored_polygon(PackedVector2Array([c + Vector2(-14, -22 * s), c + Vector2(14, -22 * s), c + Vector2(0, -36 * s)]), Color(col.darkened(0.3), alpha))
-		"mage":
-			draw_colored_polygon(PackedVector2Array([c + Vector2(-18, -22 * s), c + Vector2(18, -22 * s), c + Vector2(0, -58 * s)]), Color(col.darkened(0.3), alpha))
-			draw_line(c + Vector2(-26, 30), c + Vector2(-26, -30), Color(0.5, 0.35, 0.2, alpha), 4.0)
-			draw_circle(c + Vector2(-26, -34), 7 + sin(time * 5.0) * 1.5, Color(0.6, 0.9, 1.0, alpha))
-		_:
-			pass
-	if not show_level:
-		return
-	# Level badge
-	var badge := c + Vector2(-34, -36)
-	draw_circle(badge, 14, Color(0.10, 0.10, 0.12, alpha))
-	draw_circle(badge, 12, Color(1.0, 0.82, 0.25, alpha) if lv >= Content.MAX_LEVEL else Color(0.95, 0.95, 0.95, alpha))
-	_text(badge + Vector2(-14, 7), str(lv), 20, Color(0.1, 0.1, 0.1, alpha), 28, HORIZONTAL_ALIGNMENT_CENTER)
+func _draw_unit(cv: Node2D, p: Vector2, type: int, s: float) -> void:
+	var col := UNIT_COLORS[type]
+	var dark := Color("0b1220")
+	match type:
+		1:  # Slinger: small, with a sling ring
+			cv.draw_circle(p, 5.5 * s, dark)
+			cv.draw_circle(p, 4.0 * s, col)
+			cv.draw_arc(p + Vector2(5, -5) * s, 3.0 * s, 0, TAU, 12, col, 1.2 * s)
+		2:  # Bulwark: big, with a shield arc facing the horde
+			cv.draw_circle(p, 9.5 * s, dark)
+			cv.draw_circle(p, 7.5 * s, col)
+			cv.draw_arc(p, 9.0 * s, -PI * 0.85, -PI * 0.15, 12, Color("ffffff"), 3.0 * s)
+		3:  # Sapper: carries a glowing charge
+			cv.draw_circle(p, 6.5 * s, dark)
+			cv.draw_circle(p, 5.0 * s, col)
+			cv.draw_circle(p + Vector2(0, -1) * s, 2.2 * s, Color("ff7a2a"))
+		_:  # Guard: blade out front
+			cv.draw_circle(p, 6.5 * s, dark)
+			cv.draw_circle(p, 5.0 * s, col)
+			cv.draw_line(p + Vector2(4, -2) * s, p + Vector2(8, -9) * s, Color("ffffff"), 1.8 * s)
 
 
-func _draw_projectile(p: Dictionary) -> void:
-	var pos: Vector2 = p["pos"]
-	var dir: Vector2 = (p["aim"] - pos).normalized()
-	match p["type"]:
-		"mage":
-			draw_circle(pos, 10, Color(1.0, 0.5, 0.15))
-			draw_circle(pos, 6, Color(1.0, 0.9, 0.4))
-		"spear":
-			draw_line(pos - dir * 22, pos, Color(0.85, 0.85, 0.9), 4.0)
-		_:
-			draw_line(pos - dir * 18, pos, Color(0.95, 0.95, 0.85), 2.5)
+func _draw_fx(f: Dictionary) -> void:
+	var k: float = f["t"] / f["life"]
+	var a: Vector2 = f["a"]
+	match f["k"]:
+		"slash":
+			var b: Vector2 = f["b"]
+			top.draw_arc(b, 6.0 + 4.0 * k, 0.0, PI * 1.2, 8, Color(1, 1, 1, 0.9 * (1.0 - k)), 2.0)
+		"shot":
+			var b: Vector2 = f["b"]
+			top.draw_line(a.lerp(b, k * 0.6), a.lerp(b, minf(1.0, k * 0.6 + 0.5)), Color(0.75, 0.93, 1.0, 1.0 - k), 1.6)
+		"lob":
+			var b: Vector2 = f["b"]
+			var p := a.lerp(b, k) + Vector2(0, -26.0 * sin(k * PI))
+			top.draw_circle(p, 3.5, Color("ffb347"))
+		"boom":
+			var r: float = f["r"]
+			top.draw_circle(a, r * (0.5 + 0.5 * k), Color(1.0, 0.72, 0.30, 0.55 * (1.0 - k)))
+			top.draw_circle(a, r * 0.45 * (1.0 - k), Color(1.0, 0.97, 0.80, 0.9 * (1.0 - k)))
+			top.draw_arc(a, r * (0.6 + 0.5 * k), 0, TAU, 28, Color(1.0, 0.85, 0.5, 1.0 - k), 2.5)
+		"fall":
+			top.draw_arc(a, 5.0 + 10.0 * k, 0, TAU, 14, Color(0.75, 0.9, 1.0, 0.8 * (1.0 - k)), 1.5)
+		"leak":
+			top.draw_arc(a, 30.0 + 24.0 * k, 0, TAU, 32, Color(C_DANGER, 1.0 - k), 4.0)
 
+
+func _draw_plane() -> void:
+	var t: float = plane["t"]
+	var dir: Vector2 = plane["dir"]
+	var center: Vector2 = plane["pos"]
+	var p := center + dir * (t - Content.STRIKE_DELAY - 0.2) * 620.0
+	var side := dir.orthogonal()
+	var shadow := p + Vector2(18, 26)
+	for pair in [[shadow, Color(0, 0, 0, 0.35)], [p, Color("dfe7f5")]]:
+		var o: Vector2 = pair[0]
+		var c: Color = pair[1]
+		top.draw_colored_polygon(PackedVector2Array([o + dir * 26, o - dir * 18 + side * 6, o - dir * 18 - side * 6]), c)
+		top.draw_colored_polygon(PackedVector2Array([o + dir * 4, o - dir * 8 + side * 30, o - dir * 8 - side * 30]), c)
+		top.draw_colored_polygon(PackedVector2Array([o - dir * 12, o - dir * 20 + side * 13, o - dir * 20 - side * 13]), c)
+
+
+# ---------------------------------------------------------------- drawing: screen
 
 func _draw_hud() -> void:
-	draw_rect(Rect2(0, 0, W, 88), Color(0, 0, 0, 0.55))
-	_text(Vector2(18, 40), "Gold %d" % gold, 30, Color(1, 0.85, 0.25))
-	_text(Vector2(18, 76), "Wave %d / %d" % [wave, Content.FINAL_WAVE], 24, Color.WHITE)
-	# Gate health
-	var bw := 260.0
-	var bx := (W - bw) / 2
-	_text(Vector2(bx, 36), "Gate", 22, Color.WHITE, bw, HORIZONTAL_ALIGNMENT_CENTER)
-	draw_rect(Rect2(bx, 46, bw, 22), Color(0.2, 0.05, 0.05))
-	draw_rect(Rect2(bx, 46, bw * gate_hp / Content.GATE_HP, 22), Color(0.3, 0.8, 0.35))
-	_text(Vector2(bx, 64), "%d" % ceilf(gate_hp), 18, Color.WHITE, bw, HORIZONTAL_ALIGNMENT_CENTER)
-	# Speed toggle
-	var sr := speed_rect()
-	draw_rect(sr, Color(0.25, 0.25, 0.3))
-	_text(sr.position + Vector2(0, 36), "x%d" % int(game_speed), 26, Color.WHITE, sr.size.x, HORIZONTAL_ALIGNMENT_CENTER)
-	if message_time > 0.0:
-		var a := clampf(message_time, 0, 1)
-		draw_rect(Rect2(60, 104, W - 120, 48), Color(0, 0, 0, 0.6 * a))
-		_text(Vector2(60, 138), message, 26, Color(1, 1, 1, a), W - 120, HORIZONTAL_ALIGNMENT_CENTER)
+	buttons.clear()
+	var modal := not sim.offer.is_empty()
+	# Top strip over the canyon
+	hud.draw_rect(Rect2(0, 0, W, 86), Color(0, 0, 0, 0.38))
+	_text(hud, Vector2(20, 56), _money(sim.cash), 44, C_CASH)
+	_text(hud, Vector2(0, 36), "LEVEL %d" % sim.level, 26, C_TEXT, W, HORIZONTAL_ALIGNMENT_CENTER)
+	var left := sim.to_spawn + sim.count
+	var bar := Rect2(W / 2 - 110, 46, 220, 10)
+	hud.draw_rect(bar, Color(1, 1, 1, 0.15))
+	if sim.level_total > 0:
+		hud.draw_rect(Rect2(bar.position, Vector2(bar.size.x * (1.0 - float(left) / sim.level_total), bar.size.y)), Color("ff8a3a"))
+	_text(hud, Vector2(0, 78), "%d left" % left, 16, C_DIM, W, HORIZONTAL_ALIGNMENT_CENTER)
+	var speed_rc := Rect2(628, 18, 76, 50)
+	_button(speed_rc, "x%d" % int(speed), "speed", "", true, 24, not modal)
+	if banner_t > 0.0:
+		var a := clampf(banner_t, 0.0, 1.0)
+		hud.draw_rect(Rect2(0, 330, W, 64), Color(0, 0, 0, 0.6 * a))
+		_text(hud, Vector2(0, 372), banner, 28, Color(C_TEXT, a), W, HORIZONTAL_ALIGNMENT_CENTER)
+	if aiming:
+		_text(hud, Vector2(0, 120), "TAP THE CANYON TO BOMB IT", 22, C_DANGER, W, HORIZONTAL_ALIGNMENT_CENTER)
+
+	# Army panel
+	hud.draw_rect(Rect2(0, PANEL_Y, W, H - PANEL_Y), C_PANEL)
+	hud.draw_rect(Rect2(0, PANEL_Y, W, 3), Color("2e3750"))
+	_text(hud, Vector2(20, PANEL_Y + 34), "ARMY", 26, C_TEXT)
+	_text(hud, Vector2(104, PANEL_Y + 33), "%.1f soldiers/s" % sim.army_rate(), 18, C_DIM)
+	var frac: float = clampf(sim.base_hp / Content.BASE_HP, 0.0, 1.0)
+	var hb := Rect2(420, PANEL_Y + 14, 284, 24)
+	hud.draw_rect(hb, Color("0e1420"))
+	hud.draw_rect(Rect2(hb.position, Vector2(hb.size.x * frac, hb.size.y)), C_ACCENT.lerp(C_DANGER, 1.0 - frac))
+	_text(hud, hb.position + Vector2(0, 19), "BASE  %d / %d" % [ceili(sim.base_hp), int(Content.BASE_HP)], 16, Color("0b1220") if frac > 0.5 else C_TEXT, hb.size.x, HORIZONTAL_ALIGNMENT_CENTER)
+
+	var y := PANEL_Y + 50.0
+	for id in sim.unit_levels:
+		_unit_card(y, id, not modal)
+		y += CARD_H + CARD_GAP
+	var unlock := sim.unlock_cost()
+	if unlock >= 0:
+		var rc := Rect2(16, y, W - 32, CARD_H)
+		hud.draw_rect(rc, C_CARD)
+		_lock_icon(rc.position + Vector2(41, 41))
+		_text(hud, rc.position + Vector2(92, 36), "Recruit a new soldier", 22, C_TEXT)
+		_text(hud, rc.position + Vector2(92, 62), "Choose one of two", 16, C_DIM)
+		_button(Rect2(rc.end.x - 162, y + 12, 150, 58), _money(unlock), "unlock", "", sim.cash >= unlock, 22, not modal)
+		y += CARD_H + CARD_GAP
+	_strike_card(y, not modal)
+	if modal:
+		_draw_choice()
 
 
-func _draw_bar() -> void:
-	draw_rect(Rect2(0, BAR_Y - 8, W, H - BAR_Y + 8), Color(0.08, 0.07, 0.07))
-	for i in Content.SHOP.size():
-		var type: String = Content.SHOP[i]
-		var info: Dictionary = Content.UNITS[type]
-		var rc := shop_rect(i)
-		var ok := gold >= int(info["cost"])
-		draw_rect(rc, Color(0.22, 0.20, 0.18) if ok else Color(0.14, 0.13, 0.12))
-		draw_rect(rc, info["color"] if ok else Color(0.3, 0.3, 0.3), false, 3.0)
-		_draw_unit({"type": type, "level": 1}, rc.position + Vector2(34, 54), 1.0 if ok else 0.4, false)
-		_text(rc.position + Vector2(64, 40), info["name"], 16, Color.WHITE if ok else Color(0.5, 0.5, 0.5), 82)
-		_text(rc.position + Vector2(64, 74), "%d g" % info["cost"], 24, Color(1, 0.85, 0.25) if ok else Color(0.5, 0.45, 0.3), 82)
-	var sr := start_rect()
-	var can_start := phase == Phase.BUILD
-	draw_rect(sr, Color(0.70, 0.25, 0.15) if can_start else Color(0.25, 0.2, 0.2))
-	var label := "START WAVE %d" % (wave + 1) if can_start else "FIGHT!"
-	_text(sr.position + Vector2(0, 58), label, 26, Color.WHITE, sr.size.x, HORIZONTAL_ALIGNMENT_CENTER)
+func _unit_card(y: float, id: String, active: bool) -> void:
+	var info: Dictionary = Content.UNITS[id]
+	var lv: int = sim.unit_levels[id]
+	var rc := Rect2(16, y, W - 32, CARD_H)
+	hud.draw_rect(rc, C_CARD)
+	var icon := Rect2(rc.position + Vector2(10, 10), Vector2(62, 62))
+	hud.draw_rect(icon, C_FLOOR)
+	_draw_unit(hud, icon.get_center(), Content.UNIT_ORDER.find(id), 2.6)
+	_text(hud, rc.position + Vector2(92, 32), info["name"], 22, C_TEXT)
+	_text(hud, rc.position + Vector2(92, 54), "Lv %d   Dmg %s   %.2f/s" % [lv, _num(Content.unit_damage(id, lv)), Content.unit_spawn(id, lv)], 16, C_DIM)
+	# Stars, and progress to the next one
+	var stars: int = Content.unit_stars(lv)
+	for s in Content.MAX_STARS:
+		_star(rc.position + Vector2(100 + s * 20, 68), 7.0, C_CASH if s < stars else Color("3a4257"))
+	if stars < Content.MAX_STARS:
+		var pb := Rect2(rc.position + Vector2(206, 64), Vector2(190, 8))
+		hud.draw_rect(pb, Color("0e1420"))
+		hud.draw_rect(Rect2(pb.position, Vector2(pb.size.x * float(lv % Content.STAR_EVERY) / Content.STAR_EVERY, pb.size.y)), C_ACCENT)
+	var cost := sim.upgrade_cost(id)
+	_button(Rect2(rc.end.x - 162, y + 12, 150, 58), _money(cost), "upgrade", id, sim.cash >= cost, 22, active)
 
 
-func _draw_end_screen() -> void:
-	draw_rect(Rect2(0, 0, W, H), Color(0, 0, 0, 0.7))
-	var won := phase == Phase.WON
-	_text(Vector2(0, 520), "VICTORY!" if won else "THE GATE HAS FALLEN", 52, Color(1, 0.85, 0.25) if won else Color(1, 0.35, 0.3), W, HORIZONTAL_ALIGNMENT_CENTER)
-	_text(Vector2(0, 590), "You held %d waves" % (wave if won else wave - 1), 32, Color.WHITE, W, HORIZONTAL_ALIGNMENT_CENTER)
-	_text(Vector2(0, 680), "Tap to play again", 28, Color(0.8, 0.8, 0.8), W, HORIZONTAL_ALIGNMENT_CENTER)
+func _strike_card(y: float, active: bool) -> void:
+	var rc := Rect2(16, y, W - 32, CARD_H)
+	hud.draw_rect(rc, C_CARD)
+	var c := rc.position + Vector2(41, 41)
+	hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, -22), c + Vector2(7, 6), c + Vector2(-7, 6)]), Color("dfe7f5"))
+	hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, -6), c + Vector2(26, 8), c + Vector2(-26, 8)]), Color("dfe7f5"))
+	hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, 8), c + Vector2(11, 20), c + Vector2(-11, 20)]), Color("dfe7f5"))
+	_text(hud, rc.position + Vector2(92, 36), "Airstrike", 22, C_TEXT)
+	_text(hud, rc.position + Vector2(92, 62), "Bombs a stretch of the canyon", 16, C_DIM)
+	var brc := Rect2(rc.end.x - 162, y + 12, 150, 58)
+	if not sim.strike_unlocked:
+		_button(brc, _money(Content.STRIKE_UNLOCK_COST), "buy_strike", "", sim.cash >= Content.STRIKE_UNLOCK_COST, 22, active)
+	elif aiming:
+		_button(brc, "CANCEL", "aim", "", true, 20, active, C_DANGER)
+	elif sim.strike_ready():
+		_button(brc, "CALL", "aim", "", true, 22, active, Color("d2542a"))
+	else:
+		_button(brc, "%ds" % ceili(sim.strike_cd), "", "", false, 22, false)
+		hud.draw_rect(Rect2(brc.position + Vector2(0, brc.size.y - 6), Vector2(brc.size.x * (1.0 - sim.strike_cd / Content.STRIKE_COOLDOWN), 6)), Color("d2542a"))
 
 
-func _text(pos: Vector2, s: String, size: int, col: Color, width: float = -1.0, align := HORIZONTAL_ALIGNMENT_LEFT) -> void:
-	draw_string(font, pos, s, align, width, size, col)
+func _draw_choice() -> void:
+	hud.draw_rect(Rect2(0, 0, W, H), Color(0.02, 0.03, 0.06, 0.82))
+	_text(hud, Vector2(0, 250), "NEW SOLDIER", 22, C_ACCENT, W, HORIZONTAL_ALIGNMENT_CENTER)
+	_text(hud, Vector2(0, 306), "Choose one", 46, C_TEXT, W, HORIZONTAL_ALIGNMENT_CENTER)
+	var n := sim.offer.size()
+	var cw := 320.0
+	var x0 := (W - n * cw - (n - 1) * 24.0) / 2.0
+	for i in n:
+		var id: String = sim.offer[i]
+		var info: Dictionary = Content.UNITS[id]
+		var rc := Rect2(x0 + i * (cw + 24.0), 350, cw, 500)
+		hud.draw_rect(rc, C_CARD)
+		hud.draw_rect(rc, Color("3a4460"), false, 2.0)
+		var pic := Rect2(rc.position + Vector2(16, 16), Vector2(cw - 32, 170))
+		hud.draw_rect(pic, C_FLOOR)
+		_draw_unit(hud, pic.get_center(), Content.UNIT_ORDER.find(id), 6.0)
+		_text(hud, rc.position + Vector2(0, 232), info["name"], 32, C_TEXT, cw, HORIZONTAL_ALIGNMENT_CENTER)
+		hud.draw_multiline_string(font, rc.position + Vector2(20, 268), info["desc"], HORIZONTAL_ALIGNMENT_CENTER, cw - 40, 18, 4, C_DIM)
+		var kind := "Blast damage" if info["splash"] > 0.0 else "Damage"
+		_text(hud, rc.position + Vector2(0, 376), "%s  %s" % [kind, _num(info["damage"])], 20, C_CASH, cw, HORIZONTAL_ALIGNMENT_CENTER)
+		_text(hud, rc.position + Vector2(0, 404), "%.1f attacks/s" % info["rate"], 18, C_DIM, cw, HORIZONTAL_ALIGNMENT_CENTER)
+		_button(Rect2(rc.position + Vector2(20, 424), Vector2(cw - 40, 58)), "PICK", "choose", id, true, 24, true)
+
+
+func _button(rc: Rect2, label: String, action: String, arg: String, enabled: bool, size: int, active: bool, col := C_BTN) -> void:
+	hud.draw_rect(Rect2(rc.position + Vector2(0, 4), rc.size), Color(0, 0, 0, 0.35))
+	hud.draw_rect(rc, col if enabled else C_BTN_OFF)
+	_text(hud, rc.position + Vector2(0, rc.size.y / 2 + size * 0.36), label, size, Color.WHITE if enabled else C_DIM, rc.size.x, HORIZONTAL_ALIGNMENT_CENTER)
+	if enabled and active and action != "":
+		buttons.append({"rect": rc, "action": action, "arg": arg})
+
+
+func _lock_icon(c: Vector2) -> void:
+	hud.draw_rect(Rect2(c + Vector2(-14, -4), Vector2(28, 22)), C_DIM)
+	hud.draw_arc(c + Vector2(0, -5), 9.0, PI, TAU, 12, C_DIM, 4.0)
+
+
+func _star(c: Vector2, r: float, col: Color) -> void:
+	var pts := PackedVector2Array()
+	for i in 10:
+		var rad := r if i % 2 == 0 else r * 0.45
+		pts.append(c + Vector2.UP.rotated(i * PI / 5.0) * rad)
+	hud.draw_colored_polygon(pts, col)
+
+
+func _text(cv: Node2D, pos: Vector2, s: String, size: int, col: Color, width: float = -1.0, align := HORIZONTAL_ALIGNMENT_LEFT) -> void:
+	cv.draw_string(font, pos, s, align, width, size, col)
+
+
+func _money(v: float) -> String:
+	if v >= 1000000.0:
+		return "$%.2fM" % (v / 1000000.0)
+	if v >= 10000.0:
+		return "$%.1fK" % (v / 1000.0)
+	return "$%d" % int(v)
+
+
+func _num(v: float) -> String:
+	return "%d" % int(v) if absf(v - roundf(v)) < 0.05 else "%.1f" % v
 
 
 # ---------------------------------------------------------------- test modes
 
-## A simple bot: always buys, always merges, starts waves. Prints how far it gets.
-func _bot_act() -> void:
-	var merged := true
-	while merged:
-		merged = false
-		for a in slots.size():
-			for b in slots.size():
-				if a != b and can_merge(slots[a], slots[b]):
-					drop_unit(a, b)
-					merged = true
-					break
-			if merged:
-				break
-	var order := ["archer", "spear", "mage", "archer"]
-	var tries := 0
-	while tries < 8:
-		var type: String = order[(wave + tries) % order.size()]
-		if gold >= int(Content.UNITS[type]["cost"]) and slots.has(null):
-			buy(type)
-		tries += 1
+var _fails := 0
 
 
-func _run_autotest() -> void:
-	rng.seed = 12345
-	print("AUTOTEST start: gold=%d gate=%d" % [gold, gate_hp])
-	# 1) No army at all: the gate must fall on wave 1.
-	start_wave()
-	var t := 0.0
-	while phase == Phase.WAVE and t < 600.0:
-		step(STEP)
-		t += STEP
-	print("AUTOTEST no-army: phase=%s wave=%d" % [Phase.keys()[phase], wave])
-	# 2) Bot plays the full game.
-	reset()
-	t = 0.0
-	var act_timer := 0.0
-	while (phase == Phase.BUILD or phase == Phase.WAVE) and t < 7200.0:
-		if phase == Phase.BUILD:
-			_bot_act()
-			var before := wave
-			start_wave()
-			print("  wave %2d start  gold=%4d gate=%5.1f army=%s" % [wave, gold, gate_hp, _army_summary()])
-			if wave == before:
-				break
-		act_timer -= STEP
-		if act_timer <= 0.0:
-			_bot_act()
-			act_timer = 1.0
-		step(STEP)
-		t += STEP
-	print("AUTOTEST bot: phase=%s wave=%d gate=%.1f gold=%d time=%.0fs" % [Phase.keys()[phase], wave, gate_hp, gold, t])
+func _check(ok: bool, what: String) -> void:
+	print("  %s  %s" % ["ok  " if ok else "FAIL", what])
+	if not ok:
+		_fails += 1
 
 
-func _army_summary() -> String:
-	var parts: Array = []
-	for u in slots:
-		if u != null:
-			parts.append("%s%d" % [String(u["type"]).left(1), u["level"]])
-	return " ".join(parts)
+func _run_for(s: Sim, seconds: float, bot: bool, stop: Callable) -> void:
+	var ticks := int(seconds / Sim.TICK)
+	for i in ticks:
+		if bot and i % 15 == 0:
+			s.bot_act()
+		s.tick()
+		if stop.call():
+			return
 
 
-func _take_screenshot(path: String) -> void:
-	rng.seed = 99
-	gold = 1000
-	for type in ["spear", "spear", "archer", "archer", "mage", "archer", "spear", "mage"]:
-		buy(type)
-	drop_unit(0, 1)
-	drop_unit(2, 3)
-	wave = 5
-	phase = Phase.BUILD
-	start_wave()
-	for i in 60 * 14:
-		step(STEP)
-	gold = 135
-	queue_redraw()
+func _run_autotest() -> int:
+	_fails = 0
+	print("AUTOTEST maps")
+	for m in Content.MAPS.size():
+		var s := Sim.new()
+		s.load_map(m)
+		var groups_ok := not s.spawn_groups.is_empty()
+		for g in s.spawn_groups:
+			groups_ok = groups_ok and g.size() > 0
+		_check(s.floor_cells.size() > 300, "%s has a canyon floor (%d cells)" % [Content.MAPS[m]["name"], s.floor_cells.size()])
+		_check(groups_ok and s.up_fields.size() == s.spawn_groups.size(), "%s has entrances for the horde" % Content.MAPS[m]["name"])
+		_check(s.unit_spawn_cells.size() > 0, "%s has room for soldiers at the base" % Content.MAPS[m]["name"])
+
+	print("AUTOTEST no army: the base must fall")
+	var a := Sim.new()
+	a.rng.seed = 1
+	a.army_enabled = false
+	_run_for(a, 180.0, false, func(): return a.defeats > 0)
+	_check(a.defeats > 0 and a.level == 1, "base overrun on level 1 without an army (t=%.0fs)" % a.time)
+
+	print("AUTOTEST starting army, no purchases")
+	var b := Sim.new()
+	b.rng.seed = 2
+	_run_for(b, 240.0, false, func(): return b.level > 1 or b.defeats > 0)
+	_check(b.level == 2 and b.defeats == 0, "level 1 is cleared by the starting army (t=%.0fs, base %.0f)" % [b.time, b.base_hp])
+	_check(b.cash > 200.0, "kills pay cash (%d)" % int(b.cash))
+
+	print("AUTOTEST spending")
+	var c := Sim.new()
+	c.rng.seed = 3
+	_check(not c.upgrade("guard"), "cannot upgrade with no cash")
+	_check(not c.buy_unlock(), "cannot unlock with no cash")
+	c.cash = 1000.0
+	var dmg_before: float = c._t_dmg[0]
+	_check(c.upgrade("guard") and c.unit_levels["guard"] == 2 and c._t_dmg[0] > dmg_before, "upgrade raises level and damage")
+	_check(c.cash == 1000.0 - Content.upgrade_cost("guard", 1), "upgrade takes the cash")
+	_check(not c.upgrade("sapper"), "cannot upgrade a locked soldier")
+	_check(c.buy_unlock() and c.offer.size() == 2, "unlock offers two soldiers")
+	_check(not c.choose("guard"), "cannot choose a soldier that was not offered")
+	var pick: String = c.offer[0]
+	_check(c.choose(pick) and c.unit_levels.has(pick) and c.offer.is_empty(), "choosing adds the soldier")
+	_check(c.call_strike(c.goal) == Vector2.ZERO, "airstrike needs unlocking")
+	_check(c.buy_strike() and c.call_strike(c.goal) != Vector2.ZERO and not c.strike_ready(), "airstrike fires, then cools down")
+	_check(Content.unit_damage("guard", 10) > Content.unit_damage("guard", 9) * 1.2, "a star boosts damage")
+
+	print("AUTOTEST bot plays 15 minutes")
+	var d := Sim.new()
+	d.rng.seed = 4
+	var seen := [1]
+	_run_for(d, 900.0, true, func():
+		if d.level != seen[0]:
+			seen[0] = d.level
+			print("    level %2d reached at %4.0fs  cash=%d defeats=%d army=%s" % [d.level, d.time, int(d.cash), d.defeats, str(d.unit_levels)])
+		return false)
+	_check(d.level >= 5, "bot reaches level 5 or more (got %d, %d defeats)" % [d.level, d.defeats])
+
+	print("AUTOTEST speed with a big horde")
+	var e := Sim.new()
+	e.rng.seed = 5
+	e.level = 14
+	e.unit_levels = {"guard": 30, "slinger": 20, "bulwark": 15, "sapper": 15}
+	e._start_level()
+	var peak := 0
+	var t0 := Time.get_ticks_usec()
+	var n := 1500
+	for i in n:
+		e.tick()
+		peak = maxi(peak, e.count)
+	var ms := (Time.get_ticks_usec() - t0) / 1000.0 / n
+	print("    %.2f ms per tick, peak horde %d, soldiers %d" % [ms, peak, e.ucount])
+	_check(ms < 12.0, "a tick is fast enough for 30 per second")
+
+	print("AUTOTEST %s (%d failed)" % ["PASSED" if _fails == 0 else "FAILED", _fails])
+	return _fails
+
+
+func _take_screenshot(path: String, seconds: float) -> void:
+	sim.rng.seed = 99
+	var ticks := int(seconds / Sim.TICK)
+	for i in ticks:
+		if i % 15 == 0:
+			sim.bot_act()
+		_advance()
+	_refresh()
 	for i in 4:
 		await get_tree().process_frame
 	await RenderingServer.frame_post_draw
-	var img := get_viewport().get_texture().get_image()
-	img.save_png(path)
-	print("SCREENSHOT saved ", path)
+	get_viewport().get_texture().get_image().save_png(path)
+	print("SCREENSHOT saved %s  level=%d horde=%d soldiers=%d" % [path, sim.level, sim.count, sim.ucount])
 	get_tree().quit()

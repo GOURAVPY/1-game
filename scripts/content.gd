@@ -1,116 +1,156 @@
 extends RefCounted
-## All game content lives in this file.
+## All game content and balance numbers live in this file.
 ##
-## To add a new soldier: add an entry to UNITS and SHOP (and a "look" in main.gd _draw_unit).
-## To add a new monster: add an entry to ENEMIES and a rule to WAVE_RULES.
-## To add a boss: add it to ENEMIES with "boss": true and put it in BOSSES.
+## To add a soldier: add an entry to UNITS and its id to UNIT_ORDER (and a look in main.gd _draw_unit).
+## To add a canyon: add an entry to MAPS.
+## To change difficulty: edit the numbers and the level functions at the bottom.
 
-const START_GOLD := 100
-const GATE_HP := 100.0
-const FINAL_WAVE := 20
-const MAX_LEVEL := 5
+const START_CASH := 0
+const BASE_HP := 50.0
+const MAX_ALIVE := 2600        # most creatures alive at once
+const CELL_CAP := 7            # how tightly the horde can pack
+const UNIT_CELL_CAP := 4
+const HOLD_LINE := 0.62        # how far up the canyon your soldiers advance (0 = base, 1 = entrance)
+const LEVELS_PER_MAP := 3
 
-# Each level multiplies damage by this and speeds up attacks a little.
-const LEVEL_DAMAGE_MULT := 1.9
-const LEVEL_RATE_BONUS := 0.12
-
-## Soldiers you can buy and place on the grid.
-## damage: per hit, rate: attacks per second, range: pixels,
-## splash: radius of area damage (0 = single target).
+## Your army. Soldiers of every unlocked type march out of the base by themselves.
+## spawn: soldiers per second, rate: attacks per second,
+## reach: how far it can hit, in steps of 16 pixels (1 = melee),
+## splash: blast radius (0 = hits one creature), cost: price of the first upgrade.
 const UNITS := {
-	"spear": {
-		"name": "Spearman", "cost": 30,
-		"damage": 14.0, "rate": 1.1, "range": 330.0,
-		"proj_speed": 1200.0, "splash": 0.0,
-		"color": Color(0.30, 0.55, 0.95),
+	"guard": {
+		"name": "Guard", "hp": 20.0, "damage": 5.0, "rate": 2.0, "reach": 1,
+		"splash": 0.0, "speed": 60.0, "spawn": 2.0, "cost": 15,
+		"desc": "Marches to the front and cuts down whatever is closest.",
 	},
-	"archer": {
-		"name": "Archer", "cost": 45,
-		"damage": 9.0, "rate": 1.5, "range": 760.0,
-		"proj_speed": 1000.0, "splash": 0.0,
-		"color": Color(0.35, 0.80, 0.40),
+	"slinger": {
+		"name": "Slinger", "hp": 12.0, "damage": 4.0, "rate": 1.5, "reach": 7,
+		"splash": 0.0, "speed": 60.0, "spawn": 0.5, "cost": 40,
+		"desc": "Hangs back and picks creatures off from a distance.",
 	},
-	"mage": {
-		"name": "Mage", "cost": 70,
-		"damage": 16.0, "rate": 0.6, "range": 560.0,
-		"proj_speed": 600.0, "splash": 70.0,
-		"color": Color(0.70, 0.40, 0.95),
+	"bulwark": {
+		"name": "Bulwark", "hp": 170.0, "damage": 2.5, "rate": 1.0, "reach": 1,
+		"splash": 0.0, "speed": 44.0, "spawn": 0.25, "cost": 60,
+		"desc": "A walking wall. Hits softly but holds the line for a long time.",
 	},
-}
-
-## Order of the buy buttons at the bottom of the screen.
-const SHOP := ["spear", "archer", "mage"]
-
-## Monsters. speed: pixels per second, gate_dps: damage per second to the gate.
-const ENEMIES := {
-	"grunt": {
-		"name": "Grunt", "hp": 30.0, "speed": 60.0, "gate_dps": 2.0,
-		"gold": 4, "radius": 16.0, "color": Color(0.45, 0.62, 0.30), "boss": false,
-	},
-	"runner": {
-		"name": "Runner", "hp": 18.0, "speed": 125.0, "gate_dps": 1.5,
-		"gold": 5, "radius": 12.0, "color": Color(0.85, 0.65, 0.25), "boss": false,
-	},
-	"brute": {
-		"name": "Brute", "hp": 140.0, "speed": 34.0, "gate_dps": 6.0,
-		"gold": 14, "radius": 24.0, "color": Color(0.55, 0.35, 0.30), "boss": false,
-	},
-	"warlord": {
-		"name": "Warlord", "hp": 900.0, "speed": 26.0, "gate_dps": 15.0,
-		"gold": 80, "radius": 38.0, "color": Color(0.75, 0.20, 0.20), "boss": true,
+	"sapper": {
+		"name": "Sapper", "hp": 14.0, "damage": 6.0, "rate": 0.6, "reach": 6,
+		"splash": 30.0, "speed": 54.0, "spawn": 0.25, "cost": 120,
+		"desc": "Lobs charges into the crowd. Each blast hurts everything near it.",
 	},
 }
 
-## Which monsters appear in each wave.
-## from: first wave it appears, base: count on that wave, per_wave: extra each wave after.
-const WAVE_RULES := [
-	{"enemy": "grunt", "from": 1, "base": 6, "per_wave": 1.5},
-	{"enemy": "runner", "from": 3, "base": 2, "per_wave": 1.0},
-	{"enemy": "brute", "from": 6, "base": 1, "per_wave": 0.5},
+## Every STAR_EVERY levels a soldier earns a star, and each star multiplies its damage.
+const STAR_EVERY := 10
+const STAR_DAMAGE_MULT := 1.3
+const MAX_STARS := 5
+
+## Unit type numbers follow this order. The first one is unlocked from the start.
+const UNIT_ORDER := ["guard", "slinger", "bulwark", "sapper"]
+
+## Price of the 1st, 2nd, 3rd "new soldier" unlock.
+const UNLOCK_COSTS := [100, 450, 1600]
+
+const STRIKE_UNLOCK_COST := 250
+const STRIKE_COOLDOWN := 25.0
+const STRIKE_BOMBS := 7
+const STRIKE_SPACING := 40.0
+const STRIKE_RADIUS := 50.0
+const STRIKE_DAMAGE := 30.0
+const STRIKE_DELAY := 0.7
+
+## The horde. Index in this list is the creature's kind number.
+## dps: damage per second to your soldiers, hits: base health it removes if it gets through.
+const CREATURES := [
+	{"name": "Mite", "hp": 5.0, "speed": 40.0, "dps": 4.0, "cash": 1.0, "hits": 1.0},
+	{"name": "Brute", "hp": 55.0, "speed": 26.0, "dps": 10.0, "cash": 6.0, "hits": 3.0},
 ]
 
-## Boss waves: wave number -> boss enemy id. The boss comes last.
-const BOSSES := {5: "warlord", 10: "warlord", 15: "warlord", 20: "warlord"}
+## Canyons. Points are fractions of the battlefield (x: 0 left - 1 right, y: 0 top - 1 bottom).
+## A path that starts above the screen is an entrance. The first path ends at your base;
+## extra paths are side canyons that join it.
+const MAPS := [
+	{
+		"name": "Dogleg", "width": 150.0,
+		"paths": [[
+			Vector2(0.38, -0.05), Vector2(0.38, 0.22), Vector2(0.62, 0.40), Vector2(0.62, 0.58),
+			Vector2(0.42, 0.74), Vector2(0.46, 0.93),
+		]],
+	},
+	{
+		"name": "Long Bend", "width": 120.0,
+		"paths": [[
+			Vector2(0.25, -0.05), Vector2(0.25, 0.20), Vector2(0.75, 0.36), Vector2(0.75, 0.55),
+			Vector2(0.30, 0.70), Vector2(0.50, 0.93),
+		]],
+	},
+	{
+		"name": "Twin Forks", "width": 112.0,
+		"paths": [
+			[Vector2(0.25, -0.05), Vector2(0.25, 0.25), Vector2(0.50, 0.50), Vector2(0.50, 0.93)],
+			[Vector2(0.78, -0.05), Vector2(0.78, 0.22), Vector2(0.50, 0.50)],
+		],
+	},
+]
 
 
-## Monster health grows each wave.
-static func hp_mult(wave: int) -> float:
-	var w := float(wave - 1)
-	return 1.0 + 0.14 * w + 0.012 * w * w
+static func map_for_level(level: int) -> int:
+	return ((level - 1) / LEVELS_PER_MAP) % MAPS.size()
 
 
-## Seconds between monster spawns.
-static func spawn_interval(wave: int) -> float:
-	return maxf(0.35, 1.1 - 0.035 * wave)
+## How many creatures come in a level.
+static func horde_size(level: int) -> int:
+	return mini(20000, int(500.0 * pow(1.35, level - 1)))
 
 
-## Gold for clearing a wave.
-static func wave_bonus(wave: int) -> int:
-	return 20 + 5 * wave
+## Seconds over which the horde pours in.
+static func spawn_seconds(level: int) -> float:
+	return 26.0 + 2.5 * level
 
 
-static func unit_damage(type: String, level: int) -> float:
-	return UNITS[type]["damage"] * pow(LEVEL_DAMAGE_MULT, level - 1)
+## Creature health and bite grow each level.
+static func hp_mult(level: int) -> float:
+	return pow(1.38, level - 1)
 
 
-static func unit_rate(type: String, level: int) -> float:
-	return UNITS[type]["rate"] * (1.0 + LEVEL_RATE_BONUS * (level - 1))
+static func dps_mult(level: int) -> float:
+	return pow(1.2, level - 1)
 
 
-## Builds the list of monster ids for a wave, in spawn order.
-static func build_wave(wave: int, rng: RandomNumberGenerator) -> Array:
-	var list: Array = []
-	for rule in WAVE_RULES:
-		if wave >= rule["from"]:
-			var count := int(rule["base"] + rule["per_wave"] * (wave - rule["from"]))
-			for i in count:
-				list.append(rule["enemy"])
-	# Shuffle with our own rng so a seeded game is repeatable.
-	for i in range(list.size() - 1, 0, -1):
-		var j := rng.randi_range(0, i)
-		var tmp = list[i]
-		list[i] = list[j]
-		list[j] = tmp
-	if BOSSES.has(wave):
-		list.append(BOSSES[wave])
-	return list
+## Chance that a creature is a Brute.
+static func brute_chance(level: int) -> float:
+	if level < 3:
+		return 0.0
+	return minf(0.05, 0.008 * level)
+
+
+static func cash_mult(level: int) -> float:
+	return 1.0 + 0.1 * (level - 1)
+
+
+## Cash for clearing a level.
+static func clear_bonus(level: int) -> int:
+	return 40 + 25 * level
+
+
+static func unit_stars(unit_level: int) -> int:
+	return mini(MAX_STARS, unit_level / STAR_EVERY)
+
+
+static func unit_damage(type: String, unit_level: int) -> float:
+	return UNITS[type]["damage"] * (1.0 + 0.06 * (unit_level - 1)) \
+		* pow(STAR_DAMAGE_MULT, unit_stars(unit_level))
+
+
+static func unit_hp(type: String, unit_level: int) -> float:
+	return UNITS[type]["hp"] * (1.0 + 0.06 * (unit_level - 1))
+
+
+## Soldiers of this type that march out per second.
+static func unit_spawn(type: String, unit_level: int) -> float:
+	return UNITS[type]["spawn"] * (1.0 + 0.03 * (unit_level - 1))
+
+
+## Cost to go from unit_level to unit_level + 1.
+static func upgrade_cost(type: String, unit_level: int) -> int:
+	return int(round(UNITS[type]["cost"] * pow(1.09, unit_level - 1)))
