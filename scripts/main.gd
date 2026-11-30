@@ -13,8 +13,8 @@ const W := 720.0
 const H := 1280.0
 const MAP_H := 768.0
 const PANEL_Y := 768.0
-const CARD_H := 82.0
-const CARD_GAP := 8.0
+const CARD_H := 70.0
+const CARD_GAP := 6.0
 
 const C_PLATEAU := Color("131824")
 const C_SHADOW := Color("0a0d15")
@@ -30,7 +30,7 @@ const C_ACCENT := Color("4fc3ff")
 const C_BTN := Color("1f8fd6")
 const C_BTN_OFF := Color("343c50")
 const C_DANGER := Color("ff5a4a")
-const UNIT_COLORS: Array[Color] = [Color("e6f6ff"), Color("9fe0ff"), Color("b9c7e6"), Color("ffe2a8")]
+const UNIT_COLORS: Array[Color] = [Color("e6f6ff"), Color("9fe0ff"), Color("b9c7e6"), Color("ffe2a8"), Color("c9f2c0")]
 
 const HORDE_SHADER := """
 shader_type canvas_item;
@@ -374,6 +374,11 @@ func _draw_unit(cv: Node2D, p: Vector2, type: int, s: float) -> void:
 			cv.draw_circle(p, 6.5 * s, dark)
 			cv.draw_circle(p, 5.0 * s, col)
 			cv.draw_circle(p + Vector2(0, -1) * s, 2.2 * s, Color("ff7a2a"))
+		4:  # Repeater: twin barrels pointing up the canyon
+			cv.draw_circle(p, 6.5 * s, dark)
+			cv.draw_circle(p, 5.0 * s, col)
+			cv.draw_line(p + Vector2(-2, -3) * s, p + Vector2(-2, -11) * s, dark, 2.4 * s)
+			cv.draw_line(p + Vector2(2, -3) * s, p + Vector2(2, -11) * s, dark, 2.4 * s)
 		_:  # Guard: blade out front
 			cv.draw_circle(p, 6.5 * s, dark)
 			cv.draw_circle(p, 5.0 * s, col)
@@ -463,10 +468,10 @@ func _draw_hud() -> void:
 	if unlock >= 0:
 		var rc := Rect2(16, y, W - 32, CARD_H)
 		hud.draw_rect(rc, C_CARD)
-		_lock_icon(rc.position + Vector2(41, 41))
-		_text(hud, rc.position + Vector2(92, 36), "Recruit a new soldier", 22, C_TEXT)
-		_text(hud, rc.position + Vector2(92, 62), "Choose one of two", 16, C_DIM)
-		_button(Rect2(rc.end.x - 162, y + 12, 150, 58), _money(unlock), "unlock", "", sim.cash >= unlock, 22, not modal)
+		_lock_icon(rc.position + Vector2(35, 35))
+		_text(hud, rc.position + Vector2(84, 30), "Recruit a new soldier", 20, C_TEXT)
+		_text(hud, rc.position + Vector2(84, 52), "Choose one of two", 15, C_DIM)
+		_button(Rect2(rc.end.x - 158, y + 8, 146, 54), _money(unlock), "unlock", "", sim.cash >= unlock, 22, not modal)
 		y += CARD_H + CARD_GAP
 	_strike_card(y, not modal)
 	if modal:
@@ -478,33 +483,33 @@ func _unit_card(y: float, id: String, active: bool) -> void:
 	var lv: int = sim.unit_levels[id]
 	var rc := Rect2(16, y, W - 32, CARD_H)
 	hud.draw_rect(rc, C_CARD)
-	var icon := Rect2(rc.position + Vector2(10, 10), Vector2(62, 62))
+	var icon := Rect2(rc.position + Vector2(8, 8), Vector2(54, 54))
 	hud.draw_rect(icon, C_FLOOR)
-	_draw_unit(hud, icon.get_center(), Content.UNIT_ORDER.find(id), 2.6)
-	_text(hud, rc.position + Vector2(92, 32), info["name"], 22, C_TEXT)
-	_text(hud, rc.position + Vector2(92, 54), "Lv %d   Dmg %s   %.2f/s" % [lv, _num(Content.unit_damage(id, lv)), Content.unit_spawn(id, lv)], 16, C_DIM)
+	_draw_unit(hud, icon.get_center(), Content.UNIT_ORDER.find(id), 2.3)
+	_text(hud, rc.position + Vector2(84, 27), info["name"], 20, C_TEXT)
+	_text(hud, rc.position + Vector2(84, 46), "Lv %d   Dmg %s   %.2f/s" % [lv, _num(Content.unit_damage(id, lv)), Content.unit_spawn(id, lv)], 15, C_DIM)
 	# Stars, and progress to the next one
 	var stars: int = Content.unit_stars(lv)
 	for s in Content.MAX_STARS:
-		_star(rc.position + Vector2(100 + s * 20, 68), 7.0, C_CASH if s < stars else Color("3a4257"))
+		_star(rc.position + Vector2(92 + s * 18, 58), 6.0, C_CASH if s < stars else Color("3a4257"))
 	if stars < Content.MAX_STARS:
-		var pb := Rect2(rc.position + Vector2(206, 64), Vector2(190, 8))
+		var pb := Rect2(rc.position + Vector2(190, 55), Vector2(190, 7))
 		hud.draw_rect(pb, Color("0e1420"))
 		hud.draw_rect(Rect2(pb.position, Vector2(pb.size.x * float(lv % Content.STAR_EVERY) / Content.STAR_EVERY, pb.size.y)), C_ACCENT)
 	var cost := sim.upgrade_cost(id)
-	_button(Rect2(rc.end.x - 162, y + 12, 150, 58), _money(cost), "upgrade", id, sim.cash >= cost, 22, active)
+	_button(Rect2(rc.end.x - 158, y + 8, 146, 54), _money(cost), "upgrade", id, sim.cash >= cost, 22, active)
 
 
 func _strike_card(y: float, active: bool) -> void:
 	var rc := Rect2(16, y, W - 32, CARD_H)
 	hud.draw_rect(rc, C_CARD)
-	var c := rc.position + Vector2(41, 41)
+	var c := rc.position + Vector2(35, 35)
 	hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, -22), c + Vector2(7, 6), c + Vector2(-7, 6)]), Color("dfe7f5"))
 	hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, -6), c + Vector2(26, 8), c + Vector2(-26, 8)]), Color("dfe7f5"))
 	hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, 8), c + Vector2(11, 20), c + Vector2(-11, 20)]), Color("dfe7f5"))
-	_text(hud, rc.position + Vector2(92, 36), "Airstrike", 22, C_TEXT)
-	_text(hud, rc.position + Vector2(92, 62), "Bombs a stretch of the canyon", 16, C_DIM)
-	var brc := Rect2(rc.end.x - 162, y + 12, 150, 58)
+	_text(hud, rc.position + Vector2(84, 30), "Airstrike", 20, C_TEXT)
+	_text(hud, rc.position + Vector2(84, 52), "Bombs a stretch of the canyon", 15, C_DIM)
+	var brc := Rect2(rc.end.x - 158, y + 8, 146, 54)
 	if not sim.strike_unlocked:
 		_button(brc, _money(Content.STRIKE_UNLOCK_COST), "buy_strike", "", sim.cash >= Content.STRIKE_UNLOCK_COST, 22, active)
 	elif aiming:

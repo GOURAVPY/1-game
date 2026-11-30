@@ -16,17 +16,23 @@ const LEVELS_PER_MAP := 3
 ## Your army. Soldiers of every unlocked type march out of the base by themselves.
 ## spawn: soldiers per second, rate: attacks per second,
 ## reach: how far it can hit, in steps of 16 pixels (1 = melee),
-## splash: blast radius (0 = hits one creature), cost: price of the first upgrade.
+## splash: blast radius (0 = hits one creature), cost: price of the first upgrade,
+## pierce: how many creatures one shot goes through (1 if left out).
 const UNITS := {
 	"guard": {
-		"name": "Guard", "hp": 20.0, "damage": 5.0, "rate": 2.0, "reach": 1,
+		"name": "Guard", "hp": 32.0, "damage": 5.0, "rate": 2.0, "reach": 1,
 		"splash": 0.0, "speed": 60.0, "spawn": 2.0, "cost": 15,
 		"desc": "Marches to the front and cuts down whatever is closest.",
 	},
 	"slinger": {
 		"name": "Slinger", "hp": 12.0, "damage": 4.0, "rate": 1.5, "reach": 7,
-		"splash": 0.0, "speed": 60.0, "spawn": 0.5, "cost": 40,
-		"desc": "Hangs back and picks creatures off from a distance.",
+		"splash": 0.0, "speed": 60.0, "spawn": 0.5, "cost": 40, "pierce": 2,
+		"desc": "Hangs back and shoots. Every stone punches through two creatures.",
+	},
+	"repeater": {
+		"name": "Repeater", "hp": 18.0, "damage": 1.6, "rate": 10.0, "reach": 4,
+		"splash": 0.0, "speed": 54.0, "spawn": 0.25, "cost": 90,
+		"desc": "Plants his feet near the front and sprays shots without a pause.",
 	},
 	"bulwark": {
 		"name": "Bulwark", "hp": 170.0, "damage": 2.5, "rate": 1.0, "reach": 1,
@@ -46,10 +52,10 @@ const STAR_DAMAGE_MULT := 1.3
 const MAX_STARS := 5
 
 ## Unit type numbers follow this order. The first one is unlocked from the start.
-const UNIT_ORDER := ["guard", "slinger", "bulwark", "sapper"]
+const UNIT_ORDER := ["guard", "slinger", "bulwark", "sapper", "repeater"]
 
-## Price of the 1st, 2nd, 3rd "new soldier" unlock.
-const UNLOCK_COSTS := [100, 450, 1600]
+## Price of the 1st, 2nd, 3rd, 4th "new soldier" unlock.
+const UNLOCK_COSTS := [100, 450, 1600, 5000]
 
 const STRIKE_UNLOCK_COST := 250
 const STRIKE_COOLDOWN := 25.0

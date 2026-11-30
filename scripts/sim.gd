@@ -16,6 +16,7 @@ const NCELLS := COLS * ROWS
 const TICK := 1.0 / 30.0
 const FAR := 1.0e9
 const MAX_UNITS := 400
+const SEEK_STEPS := 6        # how far (in 16-pixel steps) a soldier notices a creature
 const NEIGHBOURS: Array[int] = [-1, 1, -COLS, COLS, -COLS - 1, -COLS + 1, COLS - 1, COLS + 1]
 const NEIGHBOUR_COST: Array[float] = [1.0, 1.0, 1.0, 1.0, 1.414, 1.414, 1.414, 1.414]
 
@@ -86,6 +87,10 @@ var utype := PackedByteArray()
 var ubranch := PackedByteArray()
 var ucell := PackedInt32Array()
 var unit_count := PackedInt32Array()
+var edist := PackedByteArray()          # steps from each spot to the nearest creature
+var enext := PackedInt32Array()         # neighbouring spot that leads toward it
+var front_dist := FAR                   # how close the horde's front is to the base
+var _queue := PackedInt32Array()
 var _spawn_acc: Array[float] = []
 var _t_dmg: Array[float] = []
 var _t_hp: Array[float] = []
@@ -93,6 +98,7 @@ var _t_rate: Array[float] = []
 var _t_speed: Array[float] = []
 var _t_splash: Array[float] = []
 var _t_reach: Array[int] = []
+var _t_pierce: Array[int] = []
 var _t_spawn: Array[float] = []
 
 var _pending: Array = []       # blasts on their way: {"t", "pos", "r", "d"}
@@ -122,6 +128,9 @@ func _init() -> void:
 	cell_cur.resize(NCELLS)
 	unit_count.resize(NCELLS)
 	cell_dmg.resize(NCELLS)
+	edist.resize(NCELLS)
+	enext.resize(NCELLS)
+	_queue.resize(NCELLS)
 	new_game()
 
 
@@ -354,6 +363,7 @@ func _refresh_units() -> void:
 	_t_splash.resize(n)
 	_t_spawn.resize(n)
 	_t_reach.resize(n)
+	_t_pierce.resize(n)
 	for t in n:
 		var id: String = Content.UNIT_ORDER[t]
 		var info: Dictionary = Content.UNITS[id]
@@ -364,6 +374,7 @@ func _refresh_units() -> void:
 		_t_speed[t] = info["speed"]
 		_t_splash[t] = info["splash"]
 		_t_reach[t] = info["reach"]
+		_t_pierce[t] = info.get("pierce", 1)
 		_t_spawn[t] = Content.unit_spawn(id, lv) if lv > 0 else 0.0
 
 
@@ -533,6 +544,23 @@ func _first_alive(c: int) -> int:
 	return -1
 
 
+## A shot that carries on: hits up to `more` other creatures in the same spot,
+## then in the spot behind it.
+func _pierce(c: int, behind: int, skip: int, amount: float, more: int) -> void:
+	for cell in [c, behind]:
+		if cell < 0 or cell >= NCELLS or floor_mask[cell] == 0:
+			continue
+		var from := cell_start[cell]
+		for j in range(from, from + cell_count[cell]):
+			var e := cell_items[j]
+			if e == skip or hp[e] <= 0.0:
+				continue
+			hp[e] -= amount
+			more -= 1
+			if more <= 0:
+				return
+
+
 ## Damages every creature within `radius` of `pos`. Returns how many were hit.
 func damage_area(pos: Vector2, radius: float, amount: float) -> int:
 	_ensure_buckets()
@@ -601,8 +629,40 @@ func _spawn_units(dt: float) -> void:
 			unit_count[c] += 1
 
 
+## For every spot near the horde: how many steps to the nearest creature (edist)
+## and which neighbouring spot leads toward it (enext). Walls are respected.
+func _enemy_field() -> void:
+	edist.fill(255)
+	front_dist = FAR
+	var head := 0
+	var tail := 0
+	for c in floor_cells:
+		if cell_count[c] > 0:
+			if front_dist == FAR:
+				front_dist = dist[c]  # floor_cells is sorted nearest-to-base first
+			edist[c] = 0
+			enext[c] = c
+			_queue[tail] = c
+			tail += 1
+	while head < tail:
+		var c := _queue[head]
+		head += 1
+		var d := edist[c]
+		if d >= SEEK_STEPS:
+			continue
+		for k in 8:
+			var n := c + NEIGHBOURS[k]
+			if n < 0 or n >= NCELLS or floor_mask[n] == 0 or edist[n] != 255:
+				continue
+			edist[n] = d + 1
+			enext[n] = c
+			_queue[tail] = n
+			tail += 1
+
+
 func _unit_step(dt: float) -> void:
 	_ensure_buckets()
+	_enemy_field()
 	var ucap: int = Content.UNIT_CELL_CAP
 	var i := 0
 	while i < ucount:
@@ -615,29 +675,16 @@ func _unit_step(dt: float) -> void:
 			continue
 		var t := utype[i]
 		ucd[i] -= dt
-		var field: Dictionary = up_fields[ubranch[i]]
-		var next: PackedInt32Array = field["next"]
-		# Look for the horde: around me first, then further up the canyon.
-		var target := -1
-		var s := c
-		for step in _t_reach[t] + 1:
-			if cell_count[s] > 0:
-				target = s
-				break
-			var around := 8 if step == 0 else 4
-			for k in around:
-				var n := s + NEIGHBOURS[k]
-				if n >= 0 and n < NCELLS and cell_count[n] > 0:
-					target = n
-					break
-			if target >= 0:
-				break
-			var s2 := next[s]
-			if s2 == s:
-				break
-			s = s2
-		if target >= 0:
+		# How many steps away the nearest creature is (255 = none close by).
+		var near := edist[c]
+		if near <= _t_reach[t]:
+			# In reach: stand and fight the nearest one.
 			if ucd[i] <= 0.0:
+				var target := c
+				var before := c
+				for step in near:
+					before = target
+					target = enext[target]
 				var e := _first_alive(target)
 				if e >= 0:
 					ucd[i] = 1.0 / _t_rate[t]
@@ -648,23 +695,44 @@ func _unit_step(dt: float) -> void:
 						events.append({"k": "lob", "from": from, "to": to})
 					else:
 						hp[e] -= _t_dmg[t]
+						if _t_pierce[t] > 1:
+							_pierce(target, target + (target - before), e, _t_dmg[t], _t_pierce[t] - 1)
 						events.append({"k": "hit", "from": from, "to": to, "type": t})
 			i += 1
 			continue
-		# March up the canyon.
-		var fxs: PackedFloat32Array = field["fx"]
-		var fys: PackedFloat32Array = field["fy"]
-		var fx := fxs[c]
-		var fy := fys[c]
+		var fx := 0.0
+		var fy := 0.0
+		var b := ubias[i]
+		var lean := b
+		if near != 255:
+			# A creature is close: go straight for the nearest one, wherever it is.
+			var toward := enext[c]
+			fx = (toward % COLS + 0.5) * CELL - ux[i]
+			fy = (toward / COLS + 0.5) * CELL - uy[i]
+			var length := sqrt(fx * fx + fy * fy)
+			if length > 0.01:
+				fx /= length
+				fy /= length
+			lean = 0.0
+		elif front_dist < dist[c] - 1.5:
+			# The horde has got behind me: fall back toward the base.
+			fx = flow_x[c]
+			fy = flow_y[c]
+		else:
+			# Nothing near: march up the canyon to the holding line.
+			var field: Dictionary = up_fields[ubranch[i]]
+			var fxs: PackedFloat32Array = field["fx"]
+			var fys: PackedFloat32Array = field["fy"]
+			fx = fxs[c]
+			fy = fys[c]
 		if fx == 0.0 and fy == 0.0:
 			i += 1
 			continue
-		var b := ubias[i]
 		var sp := _t_speed[t] * dt
 		var ox := ux[i]
 		var oy := uy[i]
-		var nx := ox + (fx - fy * b) * sp
-		var ny := maxf(0.5, oy + (fy + fx * b) * sp)
+		var nx := ox + (fx - fy * lean) * sp
+		var ny := maxf(0.5, oy + (fy + fx * lean) * sp)
 		var nc := int(ny / CELL) * COLS + int(nx / CELL)
 		if nc != c and (floor_mask[nc] == 0 or unit_count[nc] >= ucap):
 			nc = int(ny / CELL) * COLS + int(ox / CELL)

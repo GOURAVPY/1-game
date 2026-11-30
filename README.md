@@ -10,7 +10,7 @@ An original horde-defense game made with Godot 4.7. A horde of thousands pours d
 
 ## How it plays
 
-- **The battle runs by itself.** The horde comes from the top; your soldiers leave the base at the bottom and hold a line part-way up the canyon.
+- **The battle runs by itself.** The horde comes from the top; your soldiers leave the base at the bottom, go for the nearest creature, and fall back if the horde gets behind them.
 - **Kills pay cash.** Spend it in the Army panel on the bottom half of the screen.
 - **Upgrade** a soldier to raise its damage, health and how many march out per second. Every 10 levels it earns a star, which multiplies its damage.
 - **Recruit a new soldier:** pay, then choose one of two.
@@ -23,9 +23,10 @@ An original horde-defense game made with Godot 4.7. A horde of thousands pours d
 | Soldier | What it does |
 |---|---|
 | Guard | Fights at the front. You start with it. |
-| Slinger | Shoots from a distance. |
+| Slinger | Shoots from a distance. Each shot goes through two creatures. |
 | Bulwark | Very tough, hits softly, holds the line. |
 | Sapper | Lobs charges that hurt everything near the blast. |
+| Repeater | Stands near the front and fires very fast. |
 
 ## Adding things
 
