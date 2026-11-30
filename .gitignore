@@ -1,0 +1,8 @@
+# Godot generated files
+.godot/
+*.import
+export_presets.cfg
+*.tmp
+
+# Test output
+test_output/
